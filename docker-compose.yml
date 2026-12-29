@@ -1,0 +1,25 @@
+# MCP Hunter — serviço stdio (stdin aberto, TTY desligado).
+services:
+  hunter:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hunter-mcp:latest
+    container_name: hunter-mcp
+    working_dir: /opt/hunter
+    stdin_open: true          # canal do JSON-RPC (MCP via stdio)
+    tty: false                # TTY injeta \r e corrompe o protocolo
+    init: true                # reaping dos filhos do shell_exec (SPEC §3.2)
+    user: "1000:1000"         # hunter (não-root; uid casado com o volume)
+    command: ["node", "dist/index.js"]
+    volumes:
+      - ./workspace:/workspace
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # alvos locais no host
+    environment:
+      HUNTER_WORKSPACE: /workspace
+      # credenciais SÓ em runtime (bloco env do ## INSTALL) — nunca na imagem:
+      # SHODAN_API_KEY / CENSYS_API_ID / CENSYS_API_SECRET / CHAOS_KEY /
+      # GITHUB_TOKEN / BBRF_SERVER / BBRF_KEY
+    mem_limit: 2g
+    pids_limit: 512
