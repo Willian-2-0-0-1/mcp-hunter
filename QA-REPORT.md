@@ -98,3 +98,14 @@ docker compose up -d hunter                # container hunter-mcp Up (stdio aber
 - A imagem Docker foi construída e validada ao vivo (build, testes e smoke dentro do container).
 - `node:vm` não é fronteira de segurança absoluta por si só; o isolamento forte continua sendo o
   container Debian descartável (sem root) onde o servidor roda.
+
+---
+
+## QA v2 (2026-12-29) — HexStrike-inspired upgrade
+
+- **Build/typecheck**: `npm run build` (tsc strict) OK.
+- **Unit/integration (vitest)**: `npm test` -> 8 arquivos, **74 testes passando** (novos: `v2-core.test.ts`, `v2-cli.test.ts`, `jobs.test.ts`, casos v2 em `server.integration.test.ts`).
+- **Docker image**: `docker build -t hunter-mcp:latest .` OK (Debian bookworm, Node 22, Go tools, nuclei templates, Chromium, PyYAML).
+- **QA ponta a ponta** (`node scripts/qa-v2.mjs`, MCP stdio via `docker run -i --rm`, alvo HTTP local no container): **19/19 PASS**:
+  listTools/descrição; health/tool_inventory/playbook/cache_stats; shell_exec; http_request/scope_check/secret_scan; jobs (start/status/output/list/stop); plan_target/dnsx_resolve/tls_scan/naabu_scan; cache hit; katana/ffuf/feroxbuster; recon_urls/subjs/hakrawler/gau/secret_scan path; nuclei_scan (tech-detect); dalfox (XSS achado real), arjun e x8 (acharam `admin`/`debug`); sqlmap batch; browser_render CDP (DOM renderizado, network, console, links, forms, screenshot); gowitness_shot; openapi_parse JSON+YAML; graphql_introspect; jwt_analyze/hash_identify/encode_decode/payloads; cve_intel CVE-2021-44228; trufflehog_scan; scope guard com HUNTER_SCOPE bloqueando alvo fora do escopo.
+- **Notas de correção durante o QA**: parser do hakrawler (chaves `URL`/`Source`), dalfox v2.13 (JSON no stdout, entradas `{}` ignoradas), x8 v4 (`found_params`), arjun (`params` por URL), remoção do proxy `codeMcpServer` que impunha timeout de 60 s por chamada (substituído por servidor code-mode próprio com validação Zod e truncamento de resposta em 24k chars).

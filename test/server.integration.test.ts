@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +14,13 @@ const { createHunterServer } = await import("../src/server.js");
 const TOOL_NAMES = [
   "shell_exec", "fs_read", "fs_write", "fs_list", "http_request", "json_extract", "regex_scan",
   "subdomain_enum", "dns_enum", "port_scan", "http_probe", "wayback_urls", "dir_bust", "tech_fingerprint", "cve_lookup",
+  // v2: jobs, wrappers CLI, browser, inteligência e análise
+  "job_start", "job_status", "job_output", "job_list", "job_stop",
+  "nuclei_scan", "katana_crawl", "ffuf_scan", "feroxbuster_scan", "naabu_scan", "dnsx_resolve", "tls_scan",
+  "dalfox_scan", "x8_scan", "arjun_scan", "gau_urls", "hakrawler_crawl", "subjs_extract", "trufflehog_scan",
+  "secret_scan", "sqlmap_scan", "recon_urls", "gowitness_shot", "browser_render",
+  "plan_target", "playbook", "health", "tool_inventory", "cache_stats", "cache_clear", "scope_check",
+  "cve_intel", "openapi_parse", "graphql_introspect", "jwt_analyze", "hash_identify", "encode_decode", "payloads",
 ];
 
 let client: Client;
@@ -48,6 +55,46 @@ it("expõe uma única tool `code` com o contrato completo na descrição", async
     expect(desc).toContain(marker);
   }
   expect(desc).toMatch(/declare (const|function|namespace|var)? ?codemode|codemode: \{/);
+});
+
+it("v2: catálogo compacto (sem tipos gigantes) e tools novas chamáveis pelo codemode", async () => {
+  const { tools } = await client.listTools();
+  const desc = tools[0].description ?? "";
+  expect(desc.length).toBeLessThan(16_000); // cabe no contexto/limite do Orkaro sem virar 50k de tipos gerados
+  expect(desc).toContain("browser_render");
+  expect(desc).toContain("job_start");
+  const { text: t1 } = await code(`async () => {
+    const hash = JSON.parse((await codemode.hash_identify({ hash: "${"a".repeat(64)}" })).content[0].text);
+    const enc = JSON.parse((await codemode.encode_decode({ op: "base64_encode", text: "hunter" })).content[0].text);
+    const scope = JSON.parse((await codemode.scope_check({ target: "https://example.com/x" })).content[0].text);
+    const pl = JSON.parse((await codemode.playbook({ name: "web" })).content[0].text);
+    const health = JSON.parse((await codemode.health({})).content[0].text);
+    const bad = await codemode.payloads({ category: "inexistente" });
+    return { sha: hash.candidates[0].name, enc: enc.output, allowed: scope.allowed, steps: pl.steps.length, status: health.status, badIsError: !!bad.isError };
+  }`);
+  const out = JSON.parse(t1);
+  expect(out).toMatchObject({ sha: "SHA-256", enc: "aHVudGVy", allowed: true, status: "ok", badIsError: true });
+  expect(out.steps).toBeGreaterThan(3);
+});
+
+it("v2: HUNTER_SCOPE bloqueia http_request fora do escopo com erro claro", async () => {
+  vi.stubEnv("HUNTER_SCOPE", "example.com");
+  try {
+    const { text } = await code(`async () => {
+      const r = await codemode.http_request({ url: "https://not-example.org/" });
+      return { isError: r.isError, body: JSON.parse(r.content[0].text) };
+    }`);
+    const out = JSON.parse(text);
+    expect(out.isError).toBe(true);
+    expect(out.body.error).toMatch(/fora do escopo|HUNTER_SCOPE/);
+    const { text: okText } = await code(`async () => {
+      const r = await codemode.scope_check({ target: "https://api.example.com/" });
+      return JSON.parse(r.content[0].text);
+    }`);
+    expect(JSON.parse(okText).allowed).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("orquestra várias tools num único script e devolve JSON consolidado", async () => {

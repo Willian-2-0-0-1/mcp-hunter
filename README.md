@@ -1,19 +1,57 @@
 # MCP Hunter
 
-Servidor MCP chamado **Hunter**: um catálogo de 15 ferramentas (shell em Debian
-isolado, arquivos no workspace, HTTP, utilitários de recon) agregado em uma
-interface enxuta de uma única tool `code`, via
-[`@cloudflare/codemode`](https://www.npmjs.com/package/@cloudflare/codemode)
-(`codeMcpServer`). O agente cliente escreve TypeScript que chama as tools;
-o código roda numa sandbox `node:vm` e cada tool executa isolada dentro de um
-container **Debian bookworm**, devolvendo só stdout/stderr relevante.
+Servidor MCP chamado **Hunter v2**: um catálogo de **53 ferramentas** (shell em Debian
+isolado, arquivos no workspace, HTTP, recon clássico, scanners CLI, jobs em background,
+browser Chromium via CDP, inteligência de alvo/CVE e helpers de análise) agregado em uma
+interface enxuta de uma única tool `code` (code-mode). O agente cliente escreve um script
+JavaScript/TypeScript que chama `codemode.<tool>(args)`; o código roda numa sandbox
+`node:vm` e cada tool executa isolada dentro de um container **Debian bookworm**,
+devolvendo só JSON relevante. O mesmo design de tool única foi mantido (evita 151 tools
+no contexto como no HexStrike), mas sem o limite de 60 s por chamada do proxy
+`codeMcpServer` original.
 
 ```
-cliente MCP (Claude Desktop / Cursor / CLI)
-   └─ stdio JSON-RPC → index.ts → codeMcpServer()
-         ├─ sandbox node:vm (código TypeScript do agente)
-         └─ tools upstream ×15 → shell_exec dentro do container Debian
+cliente MCP (Claude Desktop / Cursor / Orkaro / CLI)
+   └─ stdio JSON-RPC → index.ts → server.ts (tool única `code`)
+         ├─ sandbox node:vm (script do agente; timeout HUNTER_SANDBOX_TIMEOUT_MS)
+         └─ 53 tools (BASE 7 + ADOPT 8 + v2 38) → CLIs/Chromium/APIs dentro do container
 ```
+
+## Hunter v2 — novidades
+
+| Grupo | Tools |
+|---|---|
+| Base (7) | `shell_exec`, `fs_read`, `fs_write`, `fs_list`, `http_request`, `json_extract`, `regex_scan` |
+| Recon clássico (8) | `subdomain_enum`, `dns_enum`, `port_scan`, `http_probe`, `wayback_urls`, `dir_bust`, `tech_fingerprint`, `cve_lookup` |
+| Scanners CLI (18) | `nuclei_scan`, `katana_crawl`, `ffuf_scan`, `feroxbuster_scan`, `naabu_scan`, `dnsx_resolve`, `tls_scan`, `dalfox_scan`, `x8_scan`, `arjun_scan`, `gau_urls`, `hakrawler_crawl`, `subjs_extract`, `trufflehog_scan`, `secret_scan`, `sqlmap_scan`, `recon_urls`, `gowitness_shot` |
+| Jobs (5) | `job_start`, `job_status`, `job_output`, `job_list`, `job_stop` — comandos em background com log em `jobs/<id>.log`, independentes do timeout do sandbox |
+| Browser (1) | `browser_render` — Chromium headless via CDP: DOM renderizado (SPA/JS), links/formulários/scripts, XHR/fetch, console, screenshot, ações (`click`, `type`, `press`, `wait`, `scroll`) |
+| Inteligência (7) | `plan_target` (classifica alvo, faz probe rápido de tech e sugere steps), `playbook` (recon, web, api, bug_bounty, cve, secrets), `health`, `tool_inventory`, `cache_stats`, `cache_clear`, `scope_check` |
+| Análise (7) | `cve_intel` (NVD + EPSS + CISA KEV + templates nuclei + searchsploit + PoCs GitHub), `openapi_parse` (JSON/YAML), `graphql_introspect`, `jwt_analyze`, `hash_identify`, `encode_decode`, `payloads` |
+
+Infraestrutura transversal:
+
+- **Cache LRU+TTL** (`HUNTER_CACHE=0` desliga; `HUNTER_CACHE_TTL_MS` default 600000; `HUNTER_CACHE_MAX_ENTRIES` default 500) nas tools de leitura/recon (`dns_enum`, `subdomain_enum`, `wayback_urls`, `http_probe`, `tech_fingerprint`, `cve_lookup`, `cve_intel`, `dnsx_resolve`, `tls_scan`, `nuclei_scan`, `katana_crawl`, `gau_urls`).
+- **Rate limit/cooldown**: concorrência global (`HUNTER_MAX_CONCURRENCY`, default 4) e por host (`HUNTER_HOST_CONCURRENCY`, default 2); respostas 429/503 com `Retry-After` colocam o host em cooldown e `http_request` avisa em vez de insistir.
+- **Scope guard**: `HUNTER_SCOPE="example.com,*.corp.example.com,10.0.0.0/16"` permite só esses alvos nas tools de rede; `HUNTER_BLOCK_PRIVATE=1` bloqueia loopback/privados. Sem essas envs nada muda (compatível com uso local).
+- **Jobs**: `job_start({command,label?,timeout_ms?,max_output_bytes?})` devolve `job_id`; `job_status` traz status/tail; `job_output` pagina o log por offset; `job_stop` mata a árvore. Defaults: timeout 15 min (`HUNTER_JOB_TIMEOUT_MS`), log 2 MB (`HUNTER_JOB_MAX_OUTPUT_BYTES`).
+- **Timeout das tools**: defaults ficam ≤90 s para caber no sandbox de 120 s (`HUNTER_SANDBOX_TIMEOUT_MS`); para scans mais longos use `job_start` (ex.: `nuclei -u … -jsonl -o /workspace/nuclei.jsonl`).
+- **Wordlists**: presets `common`, `raft-small`, `directory-small`, `directory-medium`, `directory-big`, `api`, `oneforall` (SecLists/OneListForAll já na imagem) ou arquivo dentro do workspace.
+- **QA**: `npm test` (vitest, 74 testes) e `node scripts/qa-v2.mjs` (19 checks ponta a ponta contra a imagem Docker `hunter-mcp:latest`, com alvo HTTP local, Chromium real, nuclei/ffuf/ferox/naabu/dnsx/tlsx/dalfox/x8/arjun/sqlmap/trufflehog etc.).
+
+Exemplo de script code-mode:
+
+```js
+async () => {
+  const plan = JSON.parse((await codemode.plan_target({ target: "https://alvo.example", goal: "full" })).content[0].text);
+  const job = JSON.parse((await codemode.job_start({ command: "nuclei -u https://alvo.example -jsonl -o /workspace/nuclei.jsonl", label: "nuclei" })).content[0].text);
+  const page = JSON.parse((await codemode.browser_render({ url: "https://alvo.example", screenshot: true })).content[0].text);
+  return { next: plan.next_tools, job: job.job_id, title: page.title, forms: page.forms.length };
+}
+```
+
+As seções abaixo descrevem o desenho original (v1, 15 tools); os mesmos contratos continuam
+válidos para as tools base/ADOPT e os testes de integração.
 
 ## Estrutura
 

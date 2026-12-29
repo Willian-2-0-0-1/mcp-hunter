@@ -41,14 +41,14 @@ export function findBash(): string | null {
   return bashCache;
 }
 
-function shellCommand(): { file: string; args: (command: string) => string[]; usesBash: boolean } {
+export function shellCommand(): { file: string; args: (command: string) => string[]; usesBash: boolean } {
   const bash = findBash();
   if (bash) return { file: bash, args: (command) => ["-o", "pipefail", "-c", command], usesBash: true };
   if (IS_WIN) return { file: process.env.ComSpec || "cmd.exe", args: (command) => ["/d", "/s", "/c", command], usesBash: false };
   return { file: "/bin/sh", args: (command) => ["-c", command], usesBash: false };
 }
 
-function killProcessTree(child: ChildProcess, pid: number | undefined): void {
+export function killProcessTree(child: ChildProcess, pid: number | undefined): void {
   if (pid === undefined || IS_WIN) {
     if (IS_WIN && pid !== undefined) {
       try {

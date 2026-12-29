@@ -2,6 +2,8 @@ import { z } from "zod";
 import { defineTool } from "./types.js";
 import { jsonResult, errorResult } from "../util/result.js";
 import { errorMessage } from "../util/net.js";
+import { checkScope } from "../util/scope.js";
+import { politeFetch } from "../util/ratelimit.js";
 import {
   HTTP_DEFAULT_MAX_BODY_BYTES,
   HTTP_DEFAULT_TIMEOUT_MS,
@@ -37,6 +39,8 @@ export const httpRequest = defineTool({
       .describe(`Cap do body em bytes (default ${HTTP_DEFAULT_MAX_BODY_BYTES})`),
   },
   run: async (args) => {
+    const sc = checkScope(args.url);
+    if (!sc.allowed) return errorResult(sc.reason ?? `alvo fora do escopo: ${args.url}`, { url: args.url, scope: sc.scope });
     const timeoutMs = args.timeout_ms ?? HTTP_DEFAULT_TIMEOUT_MS;
     const cap = args.max_body_bytes ?? HTTP_DEFAULT_MAX_BODY_BYTES;
     const method = args.method ?? "GET";
@@ -49,13 +53,17 @@ export const httpRequest = defineTool({
     timer.unref?.();
     const started = Date.now();
     try {
-      const res = await fetch(args.url, {
-        method,
-        headers: args.headers,
-        body: hasBody ? args.body : undefined,
-        redirect: "follow",
-        signal: controller.signal,
-      });
+      const res = await politeFetch(
+        args.url,
+        {
+          method,
+          headers: args.headers,
+          body: hasBody ? args.body : undefined,
+          redirect: "follow",
+          signal: controller.signal,
+        },
+        { maxWaitMs: 0 },
+      );
       // Lê o corpo em streaming e para no cap: nunca bufferiza uma resposta gigante inteira.
       const chunks: Uint8Array[] = [];
       let total = 0;
