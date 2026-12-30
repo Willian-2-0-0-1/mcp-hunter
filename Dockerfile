@@ -164,6 +164,7 @@ RUN /usr/local/bin/nuclei -update-templates \
  && chown -R hunter:hunter /opt/nuclei-templates /opt/hunter
 
 ENV HUNTER_WORKSPACE=/workspace
+RUN chmod -R a+rX /opt/nuclei-templates && (useradd -u 10001 -M -d /home/exec -s /bin/bash exec || true) && mkdir -p /home/exec/.config/nuclei /home/exec/.gf /home/exec/.local && (cp /home/hunter/.gf/*.json /home/exec/.gf/ || true) && chown -R 10001:10001 /home/exec
 USER hunter
 WORKDIR /opt/hunter
 # stdio puro (sem -t: TTY injeta \r e corrompe o JSON-RPC)
