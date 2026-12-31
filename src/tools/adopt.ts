@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import dns from "node:dns/promises";
+import { Resolver as DnsResolver } from "node:dns/promises";
+import crypto from "node:crypto";
 import { z } from "zod";
 import { defineTool } from "./types.js";
 import { jsonResult, errorResult } from "../util/result.js";
@@ -56,6 +58,103 @@ function isHostnameOrIp(value: string): boolean {
 }
 
 /* ------------------------------------------------------------------ */
+/* DNS curinga: nome que só aponta para o IP do curinga não é          */
+/* subdomínio real (num scan real, 473 de 525 hosts eram o curinga).  */
+/* Dois rótulos aleatórios por zona; se ambos respondem igual, a zona  */
+/* tem curinga. Só cai quem resolve EXCLUSIVAMENTE para esses IPs;     */
+/* nomes sem resolução ficam (podem ser takeover).                     */
+/* ------------------------------------------------------------------ */
+
+const WILDCARD_MAX_ZONES = 40;
+const WILDCARD_RESOLVE_CONCURRENCY = 200;
+const WILDCARD_RESOLVE_TIMEOUT_MS = 2500;
+
+async function resolveIps(resolver: DnsResolver, host: string, timeoutMs: number): Promise<string[]> {
+  const one = async (type: "A" | "AAAA"): Promise<string[]> => {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    try {
+      const raw = await Promise.race([(type === "A" ? resolver.resolve4(host) : resolver.resolve6(host)) as Promise<unknown>, timeout]);
+      return Array.isArray(raw) ? raw.map(String) : [];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const [v4, v6] = await Promise.all([one("A"), one("AAAA")]);
+  return [...v4, ...v6].sort();
+}
+
+function parentZone(host: string): string | null {
+  const i = host.indexOf(".");
+  return i > 0 && i < host.length - 1 ? host.slice(i + 1) : null;
+}
+
+function randomLabel(): string {
+  return `hunter-${crypto.randomBytes(6).toString("hex")}`;
+}
+
+async function detectWildcardZones(resolver: DnsResolver, domain: string, hosts: string[], timeoutMs: number): Promise<Map<string, string[]>> {
+  const counts = new Map<string, number>();
+  for (const h of hosts) {
+    const zone = parentZone(h);
+    if (zone) counts.set(zone, (counts.get(zone) ?? 0) + 1);
+  }
+  const byFrequency = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([zone]) => zone);
+  const zones = dedupeStrings([domain, ...byFrequency]).slice(0, WILDCARD_MAX_ZONES);
+  const wildcard = new Map<string, string[]>();
+  await Promise.all(
+    zones.map(async (zone) => {
+      const answers = await Promise.all([randomLabel(), randomLabel()].map((label) => resolveIps(resolver, `${label}.${zone}`, timeoutMs)));
+      if (answers[0].length > 0 && answers[0].join(",") === answers[1].join(",")) wildcard.set(zone, answers[0]);
+    }),
+  );
+  return wildcard;
+}
+
+function wildcardZoneOf(host: string, ips: string[], wildcard: Map<string, string[]>): string | null {
+  if (ips.length === 0) return null;
+  let zone = parentZone(host);
+  while (zone) {
+    const w = wildcard.get(zone);
+    if (w && ips.every((ip) => w.includes(ip))) return zone;
+    zone = parentZone(zone);
+  }
+  return null;
+}
+
+async function dropWildcardHits(domain: string, hosts: string[], timeoutMs: number): Promise<{
+  kept: string[];
+  dropped: string[];
+  unresolved: number;
+  zones: Array<{ zone: string; ips: string[] }>;
+}> {
+  const resolver = new DnsResolver();
+  const wildcard = await detectWildcardZones(resolver, domain, hosts, timeoutMs);
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  let unresolved = 0;
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(WILDCARD_RESOLVE_CONCURRENCY, hosts.length) }, async () => {
+      while (next < hosts.length) {
+        const host = hosts[next++];
+        const ips = await resolveIps(resolver, host, timeoutMs);
+        if (wildcardZoneOf(host, ips, wildcard)) dropped.push(host);
+        else {
+          if (ips.length === 0) unresolved++;
+          kept.push(host); // sem resolução fica: pode ser CNAME pendurado (takeover), não curinga
+        }
+      }
+    }),
+  );
+  return { kept: kept.sort(), dropped, unresolved, zones: [...wildcard.entries()].map(([zone, ips]) => ({ zone, ips })) };
+}
+
+/* ------------------------------------------------------------------ */
 /* subdomain_enum                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -98,7 +197,7 @@ async function crtshSubdomains(domain: string, timeoutMs: number): Promise<strin
 export const subdomainEnum = defineTool({
   name: "subdomain_enum",
   description:
-    "Enumera subdomínios de um domínio combinando várias fontes (subfinder, assetfinder, chaos quando CHAOS_KEY existe; fallback crt.sh). Retorna {domain,count,subdomains,sources,errors,truncated}.",
+    "Enumera subdomínios de um domínio combinando várias fontes (subfinder, assetfinder, chaos quando CHAOS_KEY existe; fallback crt.sh) e remove os que só apontam para o IP do DNS curinga (drop_wildcard, default true). Retorna {domain,count,total,subdomains,sources,errors,truncated,wildcard:{zones,dropped,dropped_sample,unresolved}}.",
   shape: {
     domain: z
       .string()
@@ -114,6 +213,10 @@ export const subdomainEnum = defineTool({
       .describe("Fontes a usar (default: todo CLI disponível; se nenhum, crt.sh)"),
     limit: z.number().int().positive().max(50_000).optional().describe("Máximo de subdomínios retornados (default 5000)"),
     timeout_ms: z.number().int().positive().max(600_000).optional().describe("Timeout por fonte em ms (default 120000)"),
+    drop_wildcard: z
+      .boolean()
+      .optional()
+      .describe("Remove nomes que resolvem exclusivamente para os IPs do curinga da zona (default true); nomes sem resolução são mantidos"),
   },
   run: async (args) => {
     const domain = args.domain.trim().toLowerCase();
@@ -168,15 +271,33 @@ export const subdomainEnum = defineTool({
         errors,
       });
     }
-    const subdomains = unique.slice(0, limit);
+    // zonas de curinga: só vale a pena com várias zonas candidatas
+    let effective = unique;
+    let wildcard: Record<string, unknown> | undefined;
+    if (args.drop_wildcard !== false && unique.length > 0) {
+      try {
+        const filtered = await dropWildcardHits(domain, unique, 2500);
+        effective = filtered.kept;
+        wildcard = {
+          zones: filtered.zones,
+          dropped: filtered.dropped.length,
+          dropped_sample: filtered.dropped.slice(0, 100),
+          unresolved: filtered.unresolved,
+        };
+      } catch (err) {
+        errors.push({ source: "wildcard", error: errorMessage(err) });
+      }
+    }
+    const subdomains = effective.slice(0, limit);
     return jsonResult({
       domain,
       count: subdomains.length,
-      total: unique.length,
+      total: effective.length,
       subdomains,
       sources: counts,
       errors,
-      truncated: unique.length > limit,
+      truncated: effective.length > limit,
+      ...(wildcard ? { wildcard } : {}),
     });
   },
 });

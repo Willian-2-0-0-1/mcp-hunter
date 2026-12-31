@@ -45,6 +45,51 @@ const WORDLIST_PRESETS: Record<string, string[]> = {
 };
 const WORDLIST_NAMES = Object.keys(WORDLIST_PRESETS) as [string, ...string[]];
 
+/* ------------------------------------------------------------------ */
+/* templates nuclei curados (exposições)                               */
+/* ------------------------------------------------------------------ */
+
+const NUCLEI_TEMPLATES = "/opt/nuclei-templates";
+const TEMPLATE_PRESETS: Record<string, string[]> = {
+  api_docs: [
+    "http/exposures/apis/swagger-api.yaml",
+    "http/exposures/apis/openapi.yaml",
+    "http/exposures/apis/wadl-api.yaml",
+    "http/exposures/apis/redoc-api-docs.yaml",
+    "http/exposures/apis/postman-collection-exposure.yaml",
+  ],
+  springboot: ["http/misconfiguration/springboot/", "http/technologies/springboot-actuator.yaml", "http/vulnerabilities/springboot/"],
+  graphql: ["http/exposures/apis/graphql-introspection.yaml", "http/exposures/apis/graphql-playground.yaml"],
+  cors: ["http/vulnerabilities/generic/cors-misconfig.yaml"],
+  jwt: ["http/exposures/tokens/generic/jwt-token.yaml"],
+  listing: ["http/miscellaneous/directory-listing.yaml"],
+  exposures: [
+    "http/exposures/apis/swagger-api.yaml",
+    "http/exposures/apis/openapi.yaml",
+    "http/exposures/apis/wadl-api.yaml",
+    "http/exposures/apis/redoc-api-docs.yaml",
+    "http/exposures/apis/postman-collection-exposure.yaml",
+    "http/exposures/apis/graphql-introspection.yaml",
+    "http/exposures/apis/graphql-playground.yaml",
+    "http/misconfiguration/springboot/",
+    "http/technologies/springboot-actuator.yaml",
+    "http/vulnerabilities/springboot/",
+    "http/vulnerabilities/generic/cors-misconfig.yaml",
+    "http/exposures/tokens/generic/jwt-token.yaml",
+    "http/miscellaneous/directory-listing.yaml",
+  ],
+};
+const TEMPLATE_PRESET_NAMES = Object.keys(TEMPLATE_PRESETS) as [string, ...string[]];
+
+/** Caminhos do preset que existem na imagem; os ausentes são devolvidos para o chamador saber. */
+function resolveTemplatePreset(name: string): { paths: string[]; missing: string[] } {
+  const wanted = dedupeStrings((TEMPLATE_PRESETS[name] ?? []).map((rel) => `${NUCLEI_TEMPLATES}/${rel}`));
+  return {
+    paths: wanted.filter((p) => fs.existsSync(p)),
+    missing: wanted.filter((p) => !fs.existsSync(p)),
+  };
+}
+
 function resolveWordlist(arg: string | undefined): { path: string; label: string } | { error: string } {
   const name = (arg ?? "common").trim();
   if (WORDLIST_PRESETS[name]) {
@@ -70,13 +115,14 @@ function resolveWordlist(arg: string | undefined): { path: string; label: string
 export const nucleiScan = defineTool({
   name: "nuclei_scan",
   description:
-    "Roda nuclei contra uma URL/host com templates curados por severidade/tags e devolve findings normalizados: {tool:'nuclei', target, count, findings:[{template,name,severity,type,host,matchedAt,matcher,extracted,tags}], truncated, durationMs}. Use tags (ex.: cve,exposure,misconfig,tech,takeover,wp) para acelerar; severity filtra info/low/medium/high/critical.",
+    "Roda nuclei contra uma URL/host com templates curados por severidade/tags e devolve findings normalizados: {tool:'nuclei', target, count, findings:[{template,name,severity,type,host,matchedAt,matcher,extracted,tags}], truncated, durationMs}. Use tags (ex.: cve,exposure,misconfig,tech,takeover,wp) para acelerar; severity filtra info/low/medium/high/critical. preset escolhe um conjunto curado de exposições (exposures, api_docs, springboot, graphql, cors, jwt, listing); confirme cada achado pelo CONTEÚDO da resposta, não pelo status.",
   shape: {
     target: z.string().min(1).max(2000).describe("URL ou host alvo (http(s)://… ou domínio)"),
     severity: z.array(z.enum(["info", "low", "medium", "high", "critical", "unknown"])).optional().describe("Severidades incluídas (default: low,medium,high,critical)"),
     tags: z.array(z.string().min(1).max(60)).max(30).optional().describe("Tags de templates (ex.: ['cve','exposure'])"),
     exclude_tags: z.array(z.string().min(1).max(60)).max(30).optional().describe("Tags a excluir"),
     templates: z.array(z.string().min(1).max(300)).max(40).optional().describe("Templates/paths extras (-t), ex.: ['/opt/nuclei-templates/http/cves']"),
+    preset: z.enum(TEMPLATE_PRESET_NAMES).optional().describe("Conjunto curado de templates de exposição (-t); caminhos ausentes na imagem são ignorados e listados em templates_missing"),
     rate_limit: z.number().int().positive().max(500).optional().describe("Requisições/s (default 50)"),
     concurrency: z.number().int().positive().max(100).optional().describe("Templates em paralelo (-c, default 25)"),
     headers: z.record(z.string(), z.string()).optional().describe("Headers extras (-H)"),
@@ -97,6 +143,15 @@ export const nucleiScan = defineTool({
       if (args.tags?.length) parts.push("-tags", shQuote(args.tags.join(",")));
       if (args.exclude_tags?.length) parts.push("-etags", shQuote(args.exclude_tags.join(",")));
       for (const t of args.templates ?? []) parts.push("-t", shQuote(t));
+      let presetPaths: string[] = [];
+      let presetMissing: string[] = [];
+      if (args.preset) {
+        const preset = resolveTemplatePreset(args.preset);
+        presetPaths = preset.paths;
+        presetMissing = preset.missing;
+        for (const t of preset.paths) parts.push("-t", shQuote(t));
+        if (preset.paths.length === 0) return errorResult(`nuclei_scan: preset "${args.preset}" sem nenhum caminho presente em ${NUCLEI_TEMPLATES} (faltam ${preset.missing.length})`, { tool: "nuclei", preset: args.preset, templates_missing: preset.missing });
+      }
       for (const [k, v] of Object.entries(args.headers ?? {})) parts.push("-H", shQuote(`${k}: ${v}`));
       const outcome = await runCommand(parts.join(" "), { timeoutMs: args.timeout_ms ?? 90_000, maxBytes: 4 * 1024 * 1024 });
       // nuclei pode sair != 0 mesmo com achados; só falha se nada foi produzido.
@@ -117,7 +172,7 @@ export const nucleiScan = defineTool({
         cve: j.info?.classification?.["cve-id"],
         cwe: j.info?.classification?.["cwe-id"],
       }));
-      return jsonResult({ tool: "nuclei", target, count: findings.length, total: rows.length, findings, truncated: rows.length > max, durationMs: outcome.durationMs });
+      return jsonResult({ tool: "nuclei", target, count: findings.length, total: rows.length, findings, truncated: rows.length > max, durationMs: outcome.durationMs, ...(args.preset ? { preset: args.preset, templates_used: presetPaths.length, templates_missing: presetMissing } : {}) });
     } finally {
       rmSafe(dir);
     }

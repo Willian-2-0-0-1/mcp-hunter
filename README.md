@@ -85,7 +85,7 @@ disponíveis:
 | `http_request` | requisição HTTP (segue redirects, cap de bytes) | curl |
 | `json_extract` | extrair campo por dot-path/`[*]` | jq |
 | `regex_scan` | varrer texto/URL com regex (allowlist de flags) | grep |
-| `subdomain_enum` | subdomínios (multi-fonte) | subfinder, assetfinder, chaos |
+| `subdomain_enum` | subdomínios (multi-fonte), sem hits de DNS curinga | subfinder, assetfinder, chaos |
 | `dns_enum` | registros DNS (A/AAAA/CNAME/MX/NS/TXT/SOA + brute opcional) | dig (fallback node:dns) |
 | `port_scan` | portas TCP de um alvo | nmap, masscan (fallback connect-scan) |
 | `http_probe` | sondar URLs vivas + títulos (lote) | httpx, curl (fallback fetch) |

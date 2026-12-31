@@ -21,7 +21,17 @@ vi.mock("../src/util/exec.js", () => ({
   dedupeStrings: <T extends string>(items: readonly T[]) => [...new Set(items)],
   findBash: () => "/bin/bash",
 }));
-vi.mock("node:dns/promises", () => ({ default: h.dns }));
+vi.mock("node:dns/promises", () => ({
+  default: h.dns,
+  Resolver: class {
+    resolve4(host: string) {
+      return h.dns.resolve4(host);
+    }
+    resolve6(host: string) {
+      return h.dns.resolve6(host);
+    }
+  },
+}));
 
 const { subdomainEnum, dnsEnum, portScan, httpProbe, waybackUrls, dirBust, techFingerprint, cveLookup } =
   await import("../src/tools/adopt.js");
@@ -64,8 +74,11 @@ it("subdomain_enum agrega e deduplica várias fontes CLI", async () => {
     if (cmd.includes("assetfinder")) return out("a.example.com\nb.example.com\n");
     return out("c.example.com\n");
   });
+  h.dns.resolve4.mockRejectedValue(enoent);
+  h.dns.resolve6.mockRejectedValue(enoent);
   const r = json(await subdomainEnum.run({ domain: "example.com" }));
   expect(r.domain).toBe("example.com");
+  expect(r.wildcard).toEqual({ zones: [], dropped: 0, dropped_sample: [], unresolved: 5 });
   expect(r.subdomains).toEqual(["a.example.com", "b.example.com", "c.example.com", "wild.example.com", "www.example.com"]);
   expect(r.sources).toEqual({ subfinder: 3, assetfinder: 2, chaos: 1 });
   expect(r.errors).toEqual([]);
@@ -105,6 +118,29 @@ it("subdomain_enum: fonte explícita indisponível vira erro; todas falhando vir
   const fetchFail = await subdomainEnum.run({ domain: "example.com" });
   expect(fetchFail.isError).toBe(true);
   expect(fetchFail.content[0]?.text).toMatch(/falha ao enumerar subdomínios/);
+});
+
+it("subdomain_enum derruba nomes que só apontam para o IP do curinga e mantém os sem resolução", async () => {
+  vi.stubEnv("CHAOS_KEY", "k");
+  h.whichCli.mockImplementation((bin: string) => (/^subfinder$/.test(bin) ? "/usr/bin/subfinder" : null));
+  h.runCommand.mockImplementation(async (cmd: string) => {
+    if (cmd.includes("subfinder")) return out(["a.example.com", "nx.example.com", "x.wild.example.com", "wild.example.com"].join("\n") + "\n");
+    return out("");
+  });
+  // *.wild.example.com é curinga (qualquer rótulo responde igual); example.com não é
+  h.dns.resolve4.mockImplementation(async (host: string) => {
+    if (host.endsWith(".wild.example.com")) return ["203.0.113.7"];
+    if (host === "wild.example.com") return ["198.51.100.2"];
+    if (host === "a.example.com") return ["198.51.100.1"];
+    throw Object.assign(new Error("queryA ENOTFOUND"), { code: "ENOTFOUND" });
+  });
+  h.dns.resolve6.mockRejectedValue(enoent);
+  const r = json(await subdomainEnum.run({ domain: "example.com", sources: ["subfinder"] }));
+  expect(r.subdomains).toEqual(["a.example.com", "nx.example.com", "wild.example.com"]);
+  expect(r.wildcard).toEqual({ zones: [{ zone: "wild.example.com", ips: ["203.0.113.7"] }], dropped: 1, dropped_sample: ["x.wild.example.com"], unresolved: 1 });
+  const kept = json(await subdomainEnum.run({ domain: "example.com", sources: ["subfinder"], drop_wildcard: false }));
+  expect(kept.subdomains).toEqual(["a.example.com", "nx.example.com", "wild.example.com", "x.wild.example.com"]);
+  expect(kept.wildcard).toBeUndefined();
 });
 
 /* ------------------------------------------------------------------ */
